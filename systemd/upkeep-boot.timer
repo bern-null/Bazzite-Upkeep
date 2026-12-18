@@ -1,0 +1,8 @@
+[Unit]
+Description=Upkeep's check after the PC starts
+
+[Timer]
+OnBootSec=2min
+
+[Install]
+WantedBy=timers.target

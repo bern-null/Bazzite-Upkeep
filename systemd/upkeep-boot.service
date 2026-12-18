@@ -1,0 +1,11 @@
+[Unit]
+Description=Upkeep: check after the PC starts that Decky and the plugins work
+After=plugin_loader.service
+
+[Service]
+Type=oneshot
+ExecStart=@UPKEEP@ boot
+Nice=19
+CPUWeight=1
+IOSchedulingClass=idle
+TimeoutStartSec=30min

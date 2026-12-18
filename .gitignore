@@ -1,0 +1,4 @@
+# Build leftovers (the built panel in decky-plugin/dist/ is kept on purpose)
+decky-plugin/node_modules/
+__pycache__/
+*.pyc

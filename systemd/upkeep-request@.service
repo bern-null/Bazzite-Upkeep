@@ -1,0 +1,11 @@
+[Unit]
+Description=Upkeep: one request from the rescue screen
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=@UPKEEP@ _socket
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Nice=19
+RuntimeMaxSec=60

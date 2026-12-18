@@ -1,0 +1,16 @@
+[Unit]
+Description=Upkeep: check that everything works after Steam or Decky started
+After=plugin_loader.service
+
+[Service]
+Type=oneshot
+ExecStart=@UPKEEP@ scan --after-steam
+# Lowest priority so it never fights a game for CPU or disk
+Nice=19
+CPUWeight=1
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+
+[Install]
+# Also when Decky (re)starts: some plugins update themselves and then restart it.
+WantedBy=plugin_loader.service

@@ -1,0 +1,9 @@
+[Unit]
+Description=Upkeep: notice when Steam starts or updates itself
+
+[Path]
+# Steam's updater writes here every time Steam starts, and when it has downloaded an update.
+PathModified=@HOME@/.local/share/Steam/logs/bootstrap_log.txt
+
+[Install]
+WantedBy=multi-user.target

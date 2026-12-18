@@ -1,0 +1,13 @@
+[Unit]
+Description=Upkeep: requests from the rescue screen
+
+[Socket]
+ListenStream=/run/upkeep.sock
+# Only you can send requests, and the upkeep script only accepts the ones it knows.
+SocketUser=@USER@
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

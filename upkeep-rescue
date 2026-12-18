@@ -1,0 +1,1367 @@
+#!/usr/bin/env python3
+"""
+upkeep-rescue - the TV screen of Bernal's Upkeep Launcher. It works without Decky, so it is there when
+Decky is what broke: Upkeep opens it by itself then, and you can open it from your Steam library any time.
+
+It only shows what the upkeep script wrote in ~/upkeep, and sends requests to /run/upkeep.sock. It runs as
+you, not as root, and repairs nothing itself. Controller, keyboard, mouse and touch all work.
+
+  upkeep-rescue                          open the screen
+  upkeep-rescue --art FOLDER             make the pictures for the Steam library
+  upkeep-rescue --shot OUT.png [...]     draw one screen into a file (for testing, see --help)
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+
+# Steam starts programs with its own libraries in front. Those are too old for GTK, so start over without them.
+if __name__ == "__main__" and (os.environ.get("LD_LIBRARY_PATH") or os.environ.get("LD_PRELOAD")):
+    os.environ.pop("LD_LIBRARY_PATH", None)
+    os.environ.pop("LD_PRELOAD", None)
+    os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Pango, PangoCairo  # noqa: E402
+
+BASE = os.path.join(os.path.expanduser("~"), "upkeep")
+SOCKET = "/run/upkeep.sock"
+W, H = 1280, 720          # everything is drawn on this grid and scaled to the screen
+COLOR = {"bg": "#06130f", "deep": "#04100c", "card": "#0b211a", "line": "#24594a", "line2": "#14362c", "g": "#63e0b0",
+         "tx": "#d6f1e6", "dm": "#92b8a9", "am": "#f5c046", "or": "#ff9f43", "rd": "#ff6a55", "main": "#11402f", "white": "#ffffff"}
+PHASE = {"clear": ("ALL CLEAR", "g"), "caution": ("CAUTION", "am"), "alert": ("ALERT", "rd"),
+         "evasion": ("EVASION", "or"), "standby": ("STANDBY", "dm")}
+NARROW = "Barlow Semi Condensed, Roboto Condensed, Nimbus Sans Narrow, Liberation Sans Narrow, Noto Sans"
+PLAIN = "Noto Sans, Adwaita Sans, Cantarell, Sans"
+MONO = "Noto Sans Mono, Adwaita Mono, Hack, Monospace"
+
+
+# ----------------------------------------------------------------- small helpers
+
+def rgb(name, alpha=1.0):
+    h = COLOR.get(name, name).lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)) + (alpha,)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def stamp(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def moment(text):
+    try:
+        return dt.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def clock(text):
+    d = moment(text)
+    return f"{d:%H:%M}" if d else "--:--"
+
+
+def day(text):
+    d = moment(text)
+    if not d:
+        return ""
+    today = dt.datetime.now().date()
+    if d.date() == today:
+        return f"Today, {d:%H:%M}"
+    if d.date() == today - dt.timedelta(days=1):
+        return f"Yesterday, {d:%H:%M}"
+    return f"{d:%B} {d.day}, {d:%H:%M}"
+
+
+def ago(text, now=None):
+    d = moment(text)
+    if not d:
+        return ""
+    s = (now or time.time()) - d.timestamp()
+    if s < 90:
+        return "just now"
+    if s < 5400:
+        return f"{round(s / 60)} minutes ago"
+    if s < 129600:
+        return f"{round(s / 3600)} hours ago"
+    return f"{round(s / 86400)} days ago"
+
+
+def lst(x):
+    return x if isinstance(x, list) else []
+
+
+# ----------------------------------------------------------------- drawing
+
+class Pen:
+    """A cairo context with the few things these screens are made of."""
+
+    def __init__(self, cr):
+        self.cr = cr
+        self.grow = 1.0   # text size, turned down when a column would not fit
+
+    def color(self, name, alpha=1.0):
+        self.cr.set_source_rgba(*rgb(name, alpha))
+
+    def box(self, x, y, w, h, fill=None, line=None, width=1.0, alpha=1.0):
+        self.cr.rectangle(x, y, w, h)
+        if fill:
+            self.color(fill, alpha)
+            self.cr.fill_preserve() if line else self.cr.fill()
+        if line:
+            self.color(line)
+            self.cr.set_line_width(width)
+            self.cr.stroke()
+
+    def rule(self, x, y, w, color="line"):
+        self.box(x, y, w, 1, fill=color)
+
+    def path(self, d, fill=None, line=None, width=1.0, alpha=1.0):
+        """Draw an SVG path made of straight lines (M L H V Z, big or small) or cubic curves (C)."""
+        cr, x, y, cmd, first = self.cr, 0.0, 0.0, "M", True
+        tokens = re.findall(r"[A-Za-z]|-?\d*\.?\d+", d)
+        i = 0
+        while i < len(tokens):
+            if tokens[i].isalpha():
+                cmd, first = tokens[i], True
+                i += 1
+                if cmd in "Zz":
+                    cr.close_path()
+                    continue
+            need = {"H": 1, "V": 1, "C": 6}.get(cmd.upper(), 2)
+            n = [float(t) for t in tokens[i:i + need]]
+            i += need
+            rel = cmd.islower()
+            if cmd.upper() == "H":
+                x = x + n[0] if rel else n[0]
+            elif cmd.upper() == "V":
+                y = y + n[0] if rel else n[0]
+            elif cmd.upper() == "C":
+                cr.curve_to(*n)
+                x, y = n[4], n[5]
+                continue
+            else:
+                x, y = (x + n[0], y + n[1]) if rel else (n[0], n[1])
+            cr.move_to(x, y) if cmd.upper() == "M" and first else cr.line_to(x, y)
+            first = False
+        if fill:
+            self.color(fill, alpha)
+            cr.fill_preserve() if line else cr.fill()
+        if line:
+            self.color(line, 1.0 if fill else alpha)
+            cr.set_line_width(width)
+            cr.stroke()
+
+    def layout(self, text, size, font=PLAIN, bold=False, width=None, align="l", spacing=0.0, lines=None):
+        lay = PangoCairo.create_layout(self.cr)
+        fd = Pango.FontDescription.from_string(font)
+        fd.set_absolute_size(size * self.grow * Pango.SCALE)
+        if bold:
+            fd.set_weight(Pango.Weight.BOLD if bold is True else bold)
+        lay.set_font_description(fd)
+        if spacing:
+            attrs = Pango.AttrList()
+            attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
+            lay.set_attributes(attrs)
+        if width:
+            lay.set_width(int(width * Pango.SCALE))
+            lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+        lay.set_alignment({"l": Pango.Alignment.LEFT, "c": Pango.Alignment.CENTER, "r": Pango.Alignment.RIGHT}[align])
+        if lines:
+            lay.set_height(-lines)
+            lay.set_ellipsize(Pango.EllipsizeMode.END)
+        lay.set_line_spacing(1.08)
+        lay.set_text(str(text), -1)
+        return lay
+
+    def text(self, x, y, text, size=18, color="tx", dry=False, **how):
+        """Write text with its top left corner at x, y. Returns its height."""
+        lay = self.layout(text, size, **how)
+        if not dry:
+            self.color(color)
+            self.cr.move_to(x, y)
+            PangoCairo.show_layout(self.cr, lay)
+        return lay.get_pixel_size()[1]
+
+    def label(self, x, y, w, h, text, size, color, font=NARROW, bold=True, align="c", **how):
+        """A word in the middle of a box, going by the letters themselves and not by the font's line height."""
+        lay = self.layout(text, size, font=font, bold=bold, width=w, align=align, **how)
+        ink = lay.get_pixel_extents()[0]
+        self.color(color)
+        self.cr.move_to(x, y + (h - ink.height) / 2 - ink.y)
+        PangoCairo.show_layout(self.cr, lay)
+
+    def wide(self, text, size, **how):
+        return self.layout(text, size, **how).get_pixel_size()[0]
+
+    def corners(self, x, y, w, h, color="g", size=16, width=3):
+        """The four corner brackets that show what is selected."""
+        for cx, cy, sx, sy in ((x, y, 1, 1), (x + w, y, -1, 1), (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+            self.box(min(cx, cx + sx * size), min(cy, cy + sy * width), size, width, fill=color)
+            self.box(min(cx, cx + sx * width), min(cy, cy + sy * size), width, size, fill=color)
+
+    def bars(self, x, y, n, color="am", w=34, h=13, gap=5):
+        for i in range(5):
+            self.box(x + i * (w + gap), y, w, h, fill=color if i < n else None, line=color, alpha=1.0 if i < n else .4)
+        return 5 * w + 4 * gap
+
+    def lcd(self, x, y, text, height=92, color="g"):
+        """Seven-segment digits. Returns the width."""
+        on = {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd", "6": "afgedc", "7": "abc",
+              "8": "abcdefg", "9": "abcdfg", "-": "g"}
+        s, w0, h0, t, g = height / 32, 18, 32, 3.8, .7
+        h = t / 2
+
+        def hor(px, py):
+            a, b = px + h + g, px + w0 - h - g
+            return [(a, py), (a + h, py - h), (b - h, py - h), (b, py), (b - h, py + h), (a + h, py + h)]
+
+        def ver(px, y0, y1):
+            a, b = y0 + g, y1 - g
+            return [(px, a), (px + h, a + h), (px + h, b - h), (px, b), (px - h, b - h), (px - h, a + h)]
+
+        cr, at = self.cr, 0.0
+        cr.save()
+        cr.translate(x + 3 * s, y)
+        cr.transform(cairo.Matrix(s, 0, -.105 * s, s, 0, 0))
+        for ch in text:
+            if ch == ":":
+                for dy in (10.5, 21.5):
+                    self.box(at + 1, dy - 2, 4, 4, fill=color)
+                at += 8
+                continue
+            segs = {"a": hor(at, h), "g": hor(at, h0 / 2), "d": hor(at, h0 - h), "f": ver(at + h, h, h0 / 2),
+                    "b": ver(at + w0 - h, h, h0 / 2), "e": ver(at + h, h0 / 2, h0 - h), "c": ver(at + w0 - h, h0 / 2, h0 - h)}
+            for k, pts in segs.items():
+                cr.move_to(*pts[0])
+                for p in pts[1:]:
+                    cr.line_to(*p)
+                cr.close_path()
+                self.color(color if k in on.get(ch, "") else "#0e2c22")
+                cr.fill()
+            at += w0 + 4
+        cr.restore()
+        return (at - 4) * s
+
+    def hatch(self, x, y, w, h, color):
+        cr = self.cr
+        cr.save()
+        cr.rectangle(x, y, w, h)
+        cr.clip()
+        self.color(color, .15)
+        cr.set_line_width(7)
+        for k in range(int(-h), int(w), 20):
+            cr.move_to(x + k, y + h)
+            cr.line_to(x + k + h, y)
+        cr.stroke()
+        cr.restore()
+
+
+SHAPES = {"clear": None, "caution": "M14,3 26,24H2Z", "alert": "M14,1 27,14 14,27 1,14Z",
+          "evasion": "M9,2H19L26,9V19L19,26H9L2,19V9Z", "standby": "M3,3H25V25H3Z"}
+
+
+def shape(p, phase, x, y, size, color):
+    cr = p.cr
+    cr.save()
+    cr.translate(x, y)
+    cr.scale(size / 28, size / 28)
+    if SHAPES.get(phase):
+        p.path(SHAPES[phase], fill=color)
+    else:
+        cr.arc(14, 14, 9, 0, 2 * math.pi)
+        p.color(color)
+        cr.fill()
+    cr.restore()
+
+
+def scanlines(p, x, y, w, h, step=3):
+    p.color("#020907", .35)
+    for k in range(1, int(h), step):
+        p.cr.rectangle(x, y + k, w, 1)
+    p.cr.fill()
+
+
+def operator(p, x, y, w, talking=0.0):
+    """The voice on the radio."""
+    cr = p.cr
+    cr.save()
+    cr.translate(x, y)
+    cr.scale(w / 96, w / 96)
+    for d, fill in (("M0,0H96V112H0Z", "#0b2a20"), ("M0,84 22,70 30,0H66L74,70 96,84V112H0Z", "#0f3a2c"),
+                    ("M4,112 12,90 34,80H62L84,90 92,112Z", "#2f8a6b"), ("M48,80H62L84,90 92,112H48Z", "#256f56"),
+                    ("M34,80 48,96 62,80 58,70H38Z", "#17513e"), ("M38,60H58V76L48,86 38,76Z", "#48b48d"),
+                    ("M28,34 33,18H63L68,34 66,54 56,68H40L30,54Z", "#6fdcb1"), ("M48,18H63L68,34 66,54 56,68H48Z", "#4fbd94"),
+                    ("M25,30 30,12 40,6H58L67,12 71,30 60,25H36Z", "#1d6a52"), ("M48,6H58L67,12 71,30 60,25H48Z", "#175441"),
+                    ("M27,33H69L66,44H52L48,40 44,44H30Z", "#06120e"), ("M31,35.5H45L43,41H33Z", "#e6fff5"),
+                    ("M51,35.5H65L63,41H53Z", "#a9f0d3"), ("M47,44 45,52H51Z", "#3a9c79")):
+        p.path(d, fill=fill)
+    p.box(42, 58 - talking, 13, 2.6 + 2.4 * talking, fill="#0c3527")
+    p.box(21, 33, 8, 17, fill="#0a2019")
+    p.box(67, 33, 8, 17, fill="#0a2019")
+    p.path("M25,34C24,-2 72,-2 71,34", line="#0a2019", width=3.5)
+    p.path("M25,49C26,62 33,64 40,63", line="#0a2019", width=2.5)
+    p.box(37, 61, 6, 4, fill="#0a2019")
+    scanlines(p, 0, 0, 96, 112)
+    p.box(0, 0, 96, 112, line="#3a8d70")
+    cr.restore()
+
+
+LAYERS = ("PLUGINS", "DECKY", "STEAM", "SYSTEM")
+
+
+def stack(p, x, y, w, bad=None, blink=True):
+    """The four layers of the PC, with the one that changed in red."""
+    cr = p.cr
+    cr.save()
+    cr.translate(x, y)
+    cr.scale(w / 96, w / 96)
+    p.box(0, 0, 96, 112, fill="#0b2a20")
+    p.path("M0,112 48,40 96,112Z", fill="#0f3a2c")
+    for name, ly in reversed(list(zip(LAYERS, (22, 42, 62, 82)))):
+        hot = name == bad
+        top, left, right, edge = ("#ff6f5a", "#b5341f", "#8f2514", "#ffd0c7") if hot else ("#1f7358", "#134c3a", "#0e3a2c", "#4fbd94")
+        p.path(f"M14,{ly}V{ly + 8}L48,{ly + 24}V{ly + 16}Z", fill=left)
+        p.path(f"M82,{ly}V{ly + 8}L48,{ly + 24}V{ly + 16}Z", fill=right)
+        p.path(f"M48,{ly - 16} 82,{ly} 48,{ly + 16} 14,{ly}Z", fill=top, line=edge, width=1.4 if hot else .8)
+        if hot and blink:
+            p.path(f"M45.6,{ly - 9}h4.8l-1,9.5h-2.8zM46,{ly + 3}h4v4h-4z", fill="#2a0903")
+    scanlines(p, 0, 0, 96, 112)
+    p.box(0, 0, 96, 112, line="#3a8d70")
+    cr.restore()
+
+
+def radar(p, x, y, w, h, view, turn=0.0):
+    """Every part of the PC as a blip: plugins in the middle, Decky and Steam around them, the system outside."""
+    cr, cx, cy = p.cr, x + w / 2, y + h / 2
+    big = h / 2 - 10
+    broken = {b.get("key") for b in lst(view.get("broken"))}
+    color = PHASE.get(view.get("phase"), PHASE["standby"])[1]
+    color = "g" if color == "dm" else color
+    p.box(x, y, w, h, fill="deep")
+    cr.save()
+    cr.rectangle(x, y, w, h)
+    cr.clip()
+    p.color("#0c2a21")
+    cr.set_line_width(1)
+    step = 27
+    for k in range(int(w // step) + 2):
+        cr.move_to(x + k * step, y), cr.line_to(x + k * step, y + h)
+    for k in range(int(h // step) + 2):
+        cr.move_to(x, y + k * step), cr.line_to(x + w, y + k * step)
+    cr.stroke()
+    p.color("#235444")
+    for r in (big, big * .73, big * .47):
+        cr.new_sub_path()
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.stroke()
+    a = turn * 2 * math.pi
+    for k in range(24):   # the sweep, fading out behind its edge
+        p.color("g", .12 * (1 - k / 24))
+        cr.move_to(cx, cy)
+        cr.arc(cx, cy, big, a - (k + 1) * .045, a - k * .045)
+        cr.close_path()
+        cr.fill()
+    p.color("g", .75)
+    cr.set_line_width(1.6)
+    cr.move_to(cx, cy)
+    cr.line_to(cx + big * math.cos(a), cy + big * math.sin(a))
+    cr.stroke()
+
+    def mark(px, py, state, size=5.0):
+        if state == "fail":
+            p.path(f"M{px},{py - size * 1.7}l{size * 1.7},{size * 1.7}l{-size * 1.7},{size * 1.7}l{-size * 1.7},{-size * 1.7}z", fill="rd")
+        elif state == "off":
+            p.box(px - size * .7, py - size * .7, size * 1.4, size * 1.4, line="dm")
+        else:
+            cr.arc(px, py, size * .62, 0, 2 * math.pi)
+            p.color({"ok": "g", "warn": "am"}.get(state, "dm"))
+            cr.fill()
+
+    gear = lst(view.get("equipment"))
+    for i, e in enumerate(gear):
+        r = big * .4 * math.sqrt((i + .5) / max(1, len(gear)))
+        mark(cx + r * math.cos(i * 2.39996), cy + r * math.sin(i * 2.39996), "fail" if e.get("key") in broken else e.get("state"))
+    kinds = {b.get("kind") for b in lst(view.get("broken"))}
+    cause = (view.get("verdict") or {}).get("cause")
+    for name, r, deg, key, bad in (("STEAM", .73, -38, "steam", cause in ("steam", "pair")),
+                                   ("DECKY", .47, 24, "decky", bool(kinds & {"service", "menu"})),
+                                   (str(view.get("os_name") or "SYSTEM").upper(), 1.0, 152, "system", cause == "system")):
+        px, py = cx + big * r * math.cos(math.radians(deg)), cy + big * r * math.sin(math.radians(deg))
+        c = color if bad else "g"
+        if bad:
+            p.path(f"M{px},{py - 10}l10,17h-20z", fill=c)
+        else:
+            p.box(px - 5.5, py - 5.5, 11, 11, fill=c)
+        tw = p.wide(name, 14, font=NARROW, bold=True) + 4
+        left = deg > 90 and px - 14 - tw > x + 4
+        p.label(px - 14 - tw if left else px + 14, py - 10, tw, 20, name, 14, c if bad else "dm", align="r" if left else "l")
+    cr.restore()
+    p.box(x, y, w, h, line="line2")
+
+
+# ----------------------------------------------------------------- pages
+
+class Item:
+    """Something you can select and press."""
+
+    def __init__(self, title, sub="", act=None, tag="", main=False, mark=None):
+        self.title, self.sub, self.act, self.tag, self.main, self.mark = title, sub, act, tag, main, mark
+
+
+class Page:
+    """name, title, items on one side, and blocks(item) -> what to show on the other side."""
+
+    def __init__(self, name, title, items=(), blocks=None, sub=""):
+        self.name, self.title, self.items, self.blocks, self.sub = name, title, list(items), blocks, sub
+
+
+def layer_of(view):
+    """Which layer to show in red: the cause, or else what failed."""
+    v = view.get("verdict") or {}
+    cause = v.get("cause") or ((lst(v.get("suspects")) or [{}])[0] or {}).get("key") if v.get("bars", 0) > 1 else None
+    if cause in ("steam", "pair"):
+        return "STEAM"
+    if cause in ("decky", "system"):
+        return cause.upper()
+    if cause:
+        return "PLUGINS"
+    kinds = {b.get("kind") for b in lst(view.get("broken"))}
+    return "DECKY" if kinds & {"service", "menu"} else "PLUGINS" if kinds else None
+
+
+WAIT_TO_CONFIRM = 0.4   # seconds a question is on the screen before "Go ahead" counts
+RADAR_PACE = 5          # pictures a second while only the radar turns
+
+
+class App:
+    """What is on the screen. Knows nothing about GTK, so a test can draw it into a file."""
+
+    def __init__(self, plain=False):
+        self.view = self.progress = None
+        self.action_time = None
+        self.stack = ["main"]         # the page on the screen is the last one
+        self.focus, self.offset = {}, {}
+        self.notice = None            # (ok, text, until)
+        self.asked = 0.0              # when the last request went out, until a job shows up
+        self.confirming = None        # (title, steps, words)
+        self.opened = 0.0             # when the page that asks first came up
+        self.active = True            # is this the window that is in front?
+        self.said = time.time()       # when the operator started talking
+        self.plain = plain
+        self.hits = []
+        self.quit = False
+        self.talk_length = 0
+
+    # ----- what there is to choose
+
+    def go(self, name):
+        def act():
+            self.stack.append(name)
+            self.said = time.time()
+        return act
+
+    def ask(self, title, steps, words):
+        def act():
+            self.confirming = (title, steps, words)
+            self.stack.append("confirm")
+            self.focus["confirm"] = 0
+            self.opened = time.time()
+        return act
+
+    def request(self, words):
+        """Send a request. The answer comes back on another thread, so the screen keeps moving."""
+        self.asked = time.time()
+
+        def work():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(40)
+                    s.connect(SOCKET)
+                    s.sendall(json.dumps(words).encode() + b"\n")
+                    answer = json.loads(s.makefile("rb").readline(60_000))
+                ok, text = answer["ok"] is True, str(answer["message"])
+            except (OSError, ValueError, KeyError, TypeError):
+                ok, text = False, "Upkeep's helper didn't answer. Restart the PC, or run install.sh again in Desktop Mode."
+            if not ok:
+                self.asked = 0.0
+                self.notice = (False, text, time.time() + 12)
+        threading.Thread(target=work, daemon=True).start()
+
+    def happens(self, do, items=()):
+        table = (self.view or {}).get("happens") or {}
+        return lst(table.get("steam" if do == "load" and "steam" in items else do))
+
+    def fix_item(self, fix, best):
+        do, items = fix.get("do"), [str(i) for i in lst(fix.get("items"))]
+        words = {"load": ["load", str(fix.get("save")), *items], "run": ["update", *items], "off": ["off", *items],
+                 "restart": ["restart"], "repair": ["repair"], "rollback": ["rollback"]}.get(do)
+        act = self.ask(fix.get("title"), self.happens(do, items), words) if words else self.open_manual(fix.get("page"))
+        return Item(fix.get("title"), fix.get("text"), act, "BEST FIX" if best else "", main=best)
+
+    def open_manual(self, page):
+        def act():
+            pages = [m.get("id") for m in lst(self.view.get("manual"))]
+            self.focus["manual"] = pages.index(page) if page in pages else 0
+            self.go("manual")()
+        return act
+
+    def page(self):
+        name, v = self.stack[-1], self.view or {}
+        return getattr(self, "page_" + name)(v)
+
+    def page_main(self, v):
+        items, phase = [], v.get("phase")
+        for n, fix in enumerate(lst(v.get("fixes"))):
+            items.append(self.fix_item(fix, n == 0 and bool(v.get("verdict"))))
+        look = Item("Look again", "Takes a few seconds and changes nothing", lambda: self.request(["scan"]), main=not items)
+        if look.main:
+            items.append(look)
+        if v.get("undo") and phase != "evasion":
+            items.append(Item("Undo the last fix", (v["undo"].get("text") or "").rstrip(".") + ".",
+                              self.ask("Undo the last fix", [f"{v['undo'].get('text')}. This turns that around.",
+                                                             *self.happens("load")[1:]], ["undo"])))
+        if v.get("verdict"):
+            items.append(Item("Show me the evidence", "Who is blamed, who is cleared, and why", self.go("evidence")))
+        if not look.main:
+            items.append(look)
+        if v.get("saves"):
+            items.append(Item("Save points", "Go back to a day when everything worked", self.go("saves")))
+        if not v.get("verdict"):
+            items.append(Item("What was checked", "Each check, and the last few results", self.go("evidence")))
+        if v.get("equipment"):
+            items.append(Item("Turn plugins on or off", "One at a time, without Decky's menu", self.go("plugins")))
+        if v.get("manual") and not any(f.get("do") == "manual" for f in lst(v.get("fixes"))):
+            items.append(Item("Do it yourself", "Steps for what Upkeep can't undo", self.go("manual")))
+        items.append(Item("Close", "Back to Steam", self.close))
+        return Page("main", PHASE.get(phase, PHASE["standby"])[0], items)
+
+    def close(self):
+        self.quit = True
+
+    def page_confirm(self, v):
+        title, steps, words = self.confirming
+
+        def yes():
+            self.stack = ["main"]
+            self.focus["main"] = 0
+            self.request(words)
+
+        return Page("confirm", "READY?", [Item("Go ahead", "", yes, main=True), Item("Not now", "", self.back)],
+                    lambda item: [("h", title)] + [("step", n, s, None) for n, s in enumerate(steps, 1)])
+
+    def page_evidence(self, v):
+        return Page("evidence", "EVIDENCE", [Item("Back", "", self.back)])
+
+    def page_saves(self, v):
+        items = []
+        for s in lst(v.get("saves")):
+            todo = [i for i in lst(s.get("items")) if not i.get("same") and not i.get("gone") and i.get("have")
+                    and i.get("key") != "plugin:Upkeep"]
+            keys = [i["key"] for i in todo]
+            act = self.ask(f"Go back to {day(s.get('time'))}?", self.happens("load", keys), ["load", s.get("id")]) if todo else None
+            it = Item(day(s.get("time")), s.get("why"), act, "WORKED" if s.get("good") else "", mark="g" if s.get("good") else "dm")
+            it.save, it.todo = s, todo
+            items.append(it)
+        items.append(Item("Back", "", self.back))
+
+        def blocks(item):
+            s = getattr(item, "save", None)
+            if not s:
+                return [("p", "Upkeep makes a save point whenever everything works, and before it changes anything.")]
+            out = [("h", day(s.get("time"))), ("dim", s.get("why"))]
+            if not item.todo:
+                return out + [("p", "Everything in it is already the way it is now, so there is nothing to go back to.")]
+            out.append(("k", "This goes back"))
+            now = {e.get("key"): e.get("version") for e in lst(v.get("equipment"))}
+            now.update(steam=(v.get("steam") or {}).get("version"), decky=(v.get("decky") or {}).get("version"))
+            for i in item.todo[:9]:
+                was = now.get(i.get("key"))
+                out.append(("kv", i.get("name"), f"{was} → {i.get('version')}" if was != i.get("version") else f"{was}, the saved copy"))
+            if len(item.todo) > 9:
+                out.append(("dim", f"and {len(item.todo) - 9} more"))
+            if any(i["key"] == "steam" for i in item.todo) and not (v.get("steam") or {}).get("auto"):
+                out.append(("dim", "Steam itself stays as it is: putting it back needs Game Mode."))
+            return out + [("k", "The rest"), ("p", "Already the same. Your games, saves and plugin settings aren't touched.")]
+        return Page("saves", "SAVE POINTS", items, blocks)
+
+    def page_plugins(self, v):
+        items = []
+        for e in lst(v.get("equipment")):
+            off, key = bool(e.get("off")), e.get("key")
+            word = "on" if off else "off"
+            act = None if e.get("source") == "upkeep" else \
+                self.ask(f"Turn {e.get('name')} {word}?", self.happens(word), [word, key])
+            it = Item(e.get("name"), "", act, "OFF" if off else "",
+                      mark={"ok": "g", "fail": "rd", "warn": "am"}.get(e.get("state"), "dm"))
+            it.plugin = e
+            items.append(it)
+        items.append(Item("Back", "", self.back))
+
+        def blocks(item):
+            e = getattr(item, "plugin", None)
+            if not e:
+                return [("p", "Pick a plugin to turn it off or on. Decky restarts each time, which takes a few seconds.")]
+            out = [("h", e.get("name")), ("kv", "Version", e.get("version") or "?"), ("kv", "Last check", e.get("text") or "Not tested yet")]
+            if e.get("since"):
+                out.append(("kv", "On this PC since", day(e.get("since"))))
+            if e.get("source") == "upkeep":
+                return out + [("p", "Upkeep can't turn itself off.")]
+            return out + [("gap", 8), ("p", f"Press A to turn it {'on again' if e.get('off') else 'off. Its settings stay'}.")]
+        return Page("plugins", "PLUGINS", items, blocks)
+
+    def page_manual(self, v):
+        items = []
+        for m in lst(v.get("manual")):
+            it = Item(m.get("title"), "")
+            it.page = m
+            items.append(it)
+        items.append(Item("Back", "", self.back))
+
+        def blocks(item):
+            m = getattr(item, "page", None)
+            if not m:
+                return [("p", f"Steps for {v.get('os_name') or 'this system'}, for what Upkeep can't undo by itself.")]
+            out = [("h", m.get("title")), ("p", m.get("wrong")), ("dim", m.get("why"))]
+            out += [("step", n, s.get("text"), s.get("cmd")) for n, s in enumerate(lst(m.get("steps")), 1)]
+            return out + [("dim", m.get("tested"))]
+        return Page("manual", "DO IT YOURSELF", items, blocks)
+
+    # ----- buttons
+
+    def press(self, key):
+        """up, down, ok or back"""
+        if self.working():
+            if key == "back":
+                self.quit = True   # the work goes on without this screen
+            return
+        page = self.page()
+        n = self.focus.get(page.name, 0)
+        self.notice = None if self.notice and key in ("ok", "back") else self.notice
+        if key == "up":
+            self.focus[page.name] = max(0, n - 1)
+        elif key == "down":
+            self.focus[page.name] = min(len(page.items) - 1, n + 1)
+        elif key == "back":
+            self.back() if len(self.stack) > 1 else self.close()
+        elif key == "ok" and page.items and page.items[min(n, len(page.items) - 1)].act:
+            # A button that bounces, or a second press that came along with the first, must not answer the
+            # question the first one opened. "Go ahead" counts once the page has been up long enough to be seen.
+            if page.name == "confirm" and time.time() - self.opened < WAIT_TO_CONFIRM:
+                return
+            page.items[min(n, len(page.items) - 1)].act()
+
+    def back(self):
+        if len(self.stack) > 1:
+            self.stack.pop()
+            self.said = 0
+
+    def click(self, x, y):
+        for (bx, by, bw, bh), n in self.hits:
+            if bx <= x <= bx + bw and by <= y <= by + bh and not self.working():
+                self.focus[self.page().name] = n
+                self.press("ok")
+                return
+
+    # ----- news from the upkeep script
+
+    def feed(self, view=None, progress=None, action=None):
+        """New contents of status.json, progress.json or action.json."""
+        if view:
+            old, self.view = self.view, view
+            if old is None or old.get("headline") != view.get("headline") or old.get("phase") != view.get("phase"):
+                self.said = time.time()
+                self.focus["main"] = 0
+                if self.stack != ["main"] and old is not None and old.get("phase") != view.get("phase"):
+                    self.stack = ["main"]
+        if progress is not None:
+            self.progress = progress
+            started = moment(progress.get("started"))
+            if started and started.timestamp() > self.asked - 2:
+                self.asked = 0.0
+        if action and action.get("time") != self.action_time:
+            first, self.action_time = self.action_time is None, action.get("time")
+            if not first:
+                self.asked = 0.0
+                if not (action.get("action") == "scan" and action.get("ok")):
+                    self.notice = (action.get("ok") is True, str(action.get("message")), time.time() + 60)
+
+    def ready(self):
+        """Everything on file has been read once. A result that comes from here on is the answer to something
+        asked on this screen, also when there was no older one on file to tell it from."""
+        if self.action_time is None:
+            self.action_time = ""
+
+    def working(self):
+        """Is a job going that the screen should show? (A job that died leaves a file that stops changing.)"""
+        p = self.progress or {}
+        if p.get("running"):
+            d = moment(p.get("updated"))
+            if d and time.time() - d.timestamp() < 1200:
+                return True
+        return 0 < time.time() - self.asked < 45
+
+    def watching(self):
+        """Seconds left of the minute in which Upkeep watches whether a change holds, or 0."""
+        end = moment(((self.view or {}).get("watch") or {}).get("until"))
+        return max(0, int(end.timestamp() - time.time())) if end else 0
+
+    def talking(self):
+        return not self.plain and time.time() - self.said < self.talk_length / 55 + .3
+
+    def pace(self):
+        """How many pictures a second the screen needs right now. Each one is the whole screen drawn anew, so it
+        is as few as will do, and nearly none while another program is in front: a game started over this screen
+        must not be slowed down by it."""
+        if not self.active:
+            return 1
+        if self.talking():
+            return 20
+        if self.working() or self.watching():
+            return 10
+        return RADAR_PACE if not self.plain and self.stack[-1] == "main" else 2
+
+    # ----- drawing
+
+    def draw(self, cr, w, h):
+        s = min(w / W, h / H)
+        p = Pen(cr)
+        p.color("bg")
+        cr.paint()
+        cr.translate((w - W * s) / 2, (h - H * s) / 2)
+        cr.scale(s, s)
+        self.hits = []
+        if not self.view:
+            self.draw_header(p, "standby", "STANDBY", "Waiting for Upkeep's first look at this PC")
+            if self.working():
+                self.draw_work(p)
+            else:
+                p.text(48, 130, "Upkeep hasn't written anything yet. It does so about 2 minutes after Steam starts. If this "
+                                "stays, run install.sh again in Desktop Mode.", 22, width=900)
+            self.draw_footer(p, False)
+        elif self.working():
+            kind = {"update": "UPDATING", "check": "LOOKING", "scan": "LOOKING", "save": "SAVING"}.get((self.progress or {}).get("kind"), "WORKING")
+            if self.watching():
+                self.draw_header(p, "evasion", "EVASION", "The change is in. Watching for new crashes")
+            else:
+                self.draw_header(p, "evasion", kind, "Don't turn the PC off")
+            self.draw_work(p)
+            self.draw_footer(p, False)
+        else:
+            page = self.page()
+            if page.name == "main":
+                self.draw_main(p, page)
+            elif page.name == "evidence":
+                self.draw_header(p, self.view.get("phase"), page.title, self.view.get("headline"))
+                self.draw_evidence(p)
+            else:
+                self.draw_header(p, self.view.get("phase"), page.title, "")
+                self.draw_two(p, page)
+            self.draw_footer(p, len(self.stack) > 1)
+        if self.notice and time.time() < self.notice[2]:
+            self.draw_notice(p)
+        if not self.plain:
+            p.color("#000000", .16)
+            for y in range(0, H, 4):
+                cr.rectangle(-W, y, 3 * W, 1.2)
+            cr.fill()
+
+    def draw_header(self, p, phase, word, sub):
+        color = PHASE.get(phase, PHASE["standby"])[1]
+        size = 30
+        tw = p.wide(word, size, font=NARROW, bold=True, spacing=1.2)
+        p.hatch(48, 34, tw + 62, 48, color)
+        p.box(48, 34, tw + 62, 48, line=color)
+        shape(p, phase if phase in SHAPES else "standby", 58, 45, 26, color)
+        p.label(94, 34, tw + 10, 48, word, size, color, align="l", spacing=1.2)
+        p.text(48 + tw + 80, 46, sub or "", 18, "dm", width=W - 48 - tw - 80 - 330, lines=1)
+        p.text(W - 48 - 320, 36, str((self.view or {}).get("app") or "Bernal's Upkeep Launcher").upper(), 17, "g", font=NARROW, bold=True,
+               width=320, align="r", spacing=.8)
+        p.text(W - 48 - 320, 59, f"{dt.datetime.now():%H:%M}", 16, "dm", font=MONO, width=320, align="r")
+        p.rule(48, 96, W - 96)
+
+    def draw_footer(self, p, sub):
+        p.rule(48, 664, W - 96, "line2")
+        x = 48
+        keys = [("B", "Close. The work goes on")] if self.working() else [("A", "Select"), ("B", "Back" if sub else "Close")]
+        for key, text in keys:
+            cr = p.cr
+            cr.new_sub_path()
+            cr.arc(x + 14, 689, 13, 0, 2 * math.pi)
+            p.color("g")
+            cr.set_line_width(1.6)
+            cr.stroke()
+            p.label(x, 675, 28, 28, key, 16, "g")
+            p.text(x + 38, 678, text, 17, "dm")
+            x += 66 + p.wide(text, 17)
+        v = self.view or {}
+        if v.get("time"):
+            p.text(W - 648, 679, f"Checked {ago(v['time'])} · Upkeep {v.get('version')}", 15, "dm", width=600, align="r")
+
+    def draw_notice(self, p):
+        ok, text, _ = self.notice
+        lay = p.layout(text, 19, width=W - 190)
+        h = lay.get_pixel_size()[1] + 26
+        y, color = 652 - h, "g" if ok else "am"
+        p.box(48, y, W - 96, h, fill="bg")
+        p.box(48, y, W - 96, h, fill=color, line=color, alpha=.12)
+        shape(p, "clear" if ok else "caution", 62, y + h / 2 - 12, 24, color)
+        p.text(98, y + 12, text, 19, "white", width=W - 190)
+
+    def talk(self, p, x, y, w, head, text):
+        """What the operator says, typed out the first time. Returns True while still talking."""
+        self.talk_length = len(text or "")
+        shown = text or ""
+        if not self.plain and self.said:
+            shown = shown[:max(0, int((time.time() - self.said) * 55))]
+        for size in (21, 19, 17, 15):   # make it fit above the notice and the footer
+            hh = p.text(x, y, head or "", size + 7, dry=True, font=NARROW, bold=True, width=w)
+            if hh + 10 + p.text(x, y, text or "", size, dry=True, width=w) < 640 - y:
+                break
+        hh = p.text(x, y, head or "", size + 7, "white", font=NARROW, bold=True, width=w)
+        p.text(x, y + hh + 10, shown, size, width=w)
+        return len(shown) < len(text or "")
+
+    def draw_main(self, p, page):
+        v, phase = self.view, self.view.get("phase")
+        kinds = {b.get("kind") for b in lst(v.get("broken"))}
+        sub = "Decky is down. This screen works without it" if phase == "alert" and kinds & {"service", "menu"} else v.get("tagline")
+        self.draw_header(p, phase, page.title, sub)
+        verdict, now = v.get("verdict") or {}, time.time()
+        talking = self.talking()
+        p.box(48, 112, W - 96, 214, fill="deep", line="line")
+        operator(p, 58, 120, 170, talking=(math.sin(now * 26) + 1) / 2 if talking else 0)
+        stack(p, W - 228, 120, 170, layer_of(v), blink=self.plain or int(now * 2) % 2 == 0)
+        mid, mw = 250, W - 500
+        if phase == "evasion":
+            self.draw_watch(p, mid, mw)
+        elif verdict:
+            self.center_lcd(p, mid, mw, "Broke at", clock(verdict.get("first")), "g")
+            bars = verdict.get("bars") or 0
+            p.bars(mid + (mw - 190) / 2, 262, bars)
+            who = next((s.get("name") for s in lst(verdict.get("suspects")) if s.get("key") == verdict.get("cause")), None)
+            p.text(mid, 286, f"{verdict.get('word')}{': ' + who if who and verdict.get('sure') else ''}", 20, "am", width=mw, align="c")
+        else:
+            radar(p, mid, 120, mw, 198, v, turn=0.1 if self.plain else now / 7 % 1)
+        self.talk(p, 48, 348, 560, v.get("headline"), v.get("line"))
+        self.draw_items(p, page, 640, 344, W - 48 - 640, 640)
+
+    def draw_watch(self, p, x, w):
+        left = self.watching()
+        self.center_lcd(p, x, w, "Watching for another", f"{left // 60}:{left % 60:02d}", "or")
+        p.text(x, 270, (self.view.get("watch") or {}).get("text") or "", 18, "or", width=w, align="c", lines=2)
+
+    def center_lcd(self, p, x, w, label, digits, color):
+        p.text(x, 126, label, 17, "dm", width=w, align="c")
+        width = (sum(8 if c == ":" else 22 for c in digits) - 4) * 92 / 32
+        p.lcd(x + (w - width) / 2, 156, digits, 92, color)
+
+    def draw_items(self, p, page, x, y, w, bottom):
+        """The buttons, scrolled so that the selected one is always in view."""
+        if not page.items:
+            return
+        n = min(self.focus.get(page.name, 0), len(page.items) - 1)
+        heights = []
+        for it in page.items:
+            hh = p.text(0, 0, it.title or "", 20, dry=True, width=w - (130 if it.tag else 40) - (26 if it.mark else 0))
+            hh += p.text(0, 0, it.sub, 15.5, dry=True, width=w - 40 - (26 if it.mark else 0)) + 3 if it.sub else 0
+            heights.append(max(46, hh + 18))
+        tops, at = [], 0
+        for h in heights:
+            tops.append(at)
+            at += h + 8
+        room, total = bottom - y, at - 8
+        off = self.offset.get(page.name, 0)
+        if tops[n] < off or n == 0:
+            off = tops[n]
+        if tops[n] + heights[n] > off + room:
+            off = tops[n] + heights[n] - room
+        off = max(0, min(off, max(0, total - room)))
+        self.offset[page.name] = off
+        cr = p.cr
+        cr.save()
+        cr.rectangle(x - 4, y - 4, w + 8, room + 8)
+        cr.clip()
+        for k, it in enumerate(page.items):
+            ty, h = y + tops[k] - off, heights[k]
+            if ty + h < y - 4 or ty > bottom + 4:
+                continue
+            p.box(x, ty, w, h, fill="main" if it.main else "card", line="#2c7a60" if it.main else "line2")
+            tx = x + 18
+            if it.mark:
+                p.box(tx, ty + 17, 11, 11, fill=it.mark)
+                tx += 26
+            tag = p.wide(it.tag, 14, font=NARROW, bold=True, spacing=.6) + 16 if it.tag else 0
+            th = p.text(tx, ty + 9, it.title or "", 20, "white" if it.act or it.main else "tx", width=w - (tx - x) - 22 - (tag + 8 if tag else 0))
+            if it.sub:
+                p.text(tx, ty + 9 + th + 3, it.sub, 15.5, "#b3dccb" if it.main else "dm", width=w - (tx - x) - 22)
+            if tag:
+                p.box(x + w - tag - 12, ty + 11, tag, 24, fill="g")
+                p.label(x + w - tag - 12, ty + 11, tag, 24, it.tag, 14, "#06130f", spacing=.6)
+            if k == n:
+                p.corners(x, ty, w, h)
+            self.hits.append(((x, ty, w, h), k))
+        cr.restore()
+        if off > 0:
+            p.path(f"M{x + w / 2 - 9},{y - 8}l9,-9l9,9z", fill="g")
+        if off + room < total - 1:
+            p.path(f"M{x + w / 2 - 9},{bottom + 8}l9,9l9,-9z", fill="g")
+
+    def draw_two(self, p, page):
+        """A list on the left, and what the selected one is about on the right."""
+        wide = page.name == "confirm"
+        if wide:
+            self.draw_blocks(p, page.blocks(None), 48, 124, W - 420, 500)
+            self.draw_items(p, page, 48, 520, 420, 648)
+            return
+        n = min(self.focus.get(page.name, 0), len(page.items) - 1)
+        self.draw_items(p, page, 48, 124, 470, 636)
+        p.box(546, 120, 1, 520, fill="line2")
+        if page.blocks:
+            self.draw_blocks(p, page.blocks(page.items[n]), 574, 124, W - 48 - 574, 636)
+
+    def draw_blocks(self, p, blocks, x, y, w, bottom):
+        """Text in a column, made smaller until it fits."""
+        for grow in (1.0, .94, .88, .82, .76, .7):
+            p.grow = grow
+            if y + self.run_blocks(p, blocks, x, y, w, dry=True) <= bottom:
+                break
+        self.run_blocks(p, blocks, x, y, w, dry=False)
+        p.grow = 1.0
+
+    def run_blocks(self, p, blocks, x, y, w, dry):
+        top = y
+        for kind, *a in blocks:
+            if kind == "h":
+                y += p.text(x, y, a[0] or "", 27, "white", dry=dry, font=NARROW, bold=True, width=w) + 12
+            elif kind == "k":
+                y += 8
+                y += p.text(x, y, (a[0] or "").upper(), 16, "g", dry=dry, font=NARROW, bold=True, width=w, spacing=.8) + 5
+            elif kind in ("p", "dim"):
+                y += p.text(x, y, a[0] or "", 18 if kind == "p" else 16.5, "tx" if kind == "p" else "dm", dry=dry, width=w) + 10
+            elif kind == "gap":
+                y += a[0]
+            elif kind == "kv":
+                left = p.text(x, y, a[0] or "", 18, "tx", dry=dry, width=w * .46)
+                y += max(left, p.text(x + w * .48, y, a[1] or "", 18, "dm", dry=dry, width=w * .52)) + 7
+            elif kind == "step":
+                size = 26 * p.grow
+                if not dry:
+                    p.box(x, y, size, size, line="g", width=1.6)
+                    p.label(x, y, size, size, str(a[0]), 17, "g")
+                hh = p.text(x + size + 14, y, a[1] or "", 18, dry=dry, width=w - size - 14)
+                if a[2]:
+                    ch = p.text(0, 0, a[2], 16, dry=True, font=MONO, width=w - size - 14 - 24)
+                    if not dry:
+                        p.box(x + size + 14, y + hh + 6, w - size - 14, ch + 14, fill="#020907", line="line2")
+                        p.text(x + size + 26, y + hh + 13, a[2], 16, "#eafff6", font=MONO, width=w - size - 14 - 24)
+                    hh += ch + 20
+                y += max(hh, size) + 11
+        return y - top
+
+    def draw_evidence(self, p):
+        v = self.view
+        verdict = v.get("verdict")
+        x, y, w = 48, 116, 560
+        rows = []
+        if verdict:
+            for s in lst(verdict.get("suspects"))[:5]:
+                step = f"{s.get('from')} → {s.get('to')}" if s.get("from") and s.get("to") else s.get("to") or ""
+                rows.append((s.get("name"), step, s.get("word"), {0: "dm", 1: "dm"}.get(s.get("bars"), "rd" if s.get("bars", 0) > 3 else "am"),
+                             s.get("why")))
+            rows += [(c.get("name"), "", "Ruled out", "g", c.get("why")) for c in lst(verdict.get("cleared"))[:5]]
+        else:
+            tone = {"ok": ("Fine", "g"), "fail": ("Broken", "rd"), "warn": ("Look", "am")}
+            rows = [(c.get("name"), "", *tone.get(c.get("state"), ("No answer", "dm")), c.get("text")) for c in lst(v.get("checks"))]
+        for name, step, word, color, why in rows:
+            tw = p.wide((word or "").upper(), 14, font=NARROW, bold=True, spacing=.6) + 16
+            p.text(x, y, name or "", 19, "white", width=w - tw - 12, lines=1, bold=Pango.Weight.SEMIBOLD)
+            p.box(x + w - tw, y + 2, tw, 24, line=color, width=1.6)
+            p.label(x + w - tw, y + 2, tw, 24, (word or "").upper(), 14, color, spacing=.6)
+            y += 28
+            y += p.text(x, y, f"{step}. {why}" if step else why or "", 16, "dm", width=w, lines=2) + 8
+            p.rule(x, y, w, "line2")
+            y += 8
+            if y > 600:
+                break
+        x, y = 648, 116
+        p.box(628, 116, 1, 520, fill="line2")
+        y += p.text(x, y, "WHAT THE LOGS SAY" if verdict else "THE LAST RESULTS", 16, "g", font=NARROW, bold=True, spacing=.8) + 10
+        if verdict:
+            lines = [(e.get("time"), f"{b.get('name')}: {e.get('text')}", "#ffab9e") for b in lst(v.get("broken")) for e in lst(b.get("events"))[:2]]
+            lines += [(s.get("since"), f"{s.get('name')} changed to {s.get('to')}", "#f8d688") for s in lst(verdict.get("suspects")) if s.get("since")]
+            lines = sorted(lines, key=lambda l: str(l[0]))[-9:]
+            if not lines:
+                lines = [(None, "Nothing. The logs don't mention it, which can happen when a program just stops.", "tx")]
+        else:
+            lines = [(e.get("time"), e.get("text"), {"good": "#a3ecd0", "bad": "#ffab9e"}.get(e.get("state"), "#f8d688"))
+                     for e in lst(v.get("log"))]
+        limit = 520 if verdict else 630
+        for t, text, color in lines:
+            d = moment(t)
+            if d:
+                same = d.date() == dt.datetime.now().date()
+                p.text(x, y + 1, f"{d:%H:%M:%S}" if same else f"{d:%b} {d.day}, {d:%H:%M}", 14.5, "dm", font=MONO)
+            off = 124 if d else 0
+            y += p.text(x + off, y, text or "", 16, color, width=W - 48 - x - off, lines=3) + 8
+            if y > limit:
+                break
+        if verdict and verdict.get("prove"):
+            y = max(y + 6, 470)
+            hh = p.text(0, 0, verdict["prove"], 17, dry=True, width=W - 48 - x - 28)
+            p.box(x, y, W - 48 - x, hh + 46, fill="card", line="line2")
+            p.text(x + 14, y + 10, "WHAT WOULD PROVE IT", 15, "g", font=NARROW, bold=True, spacing=.8)
+            p.text(x + 14, y + 32, verdict["prove"], 17, width=W - 48 - x - 28)
+
+    def draw_work(self, p):
+        items, now = lst((self.progress or {}).get("items")) if (self.progress or {}).get("running") else [], time.time()
+        p.box(48, 112, W - 96, 214, fill="deep", line="line")
+        operator(p, 58, 120, 170)
+        layer = next((i.get("key") for i in items if i.get("state") == "working"), "")
+        stack(p, W - 228, 120, 170, {"steam": "STEAM", "decky": "DECKY", "system": "SYSTEM"}.get(
+            layer, "PLUGINS" if str(layer).startswith("plugin") else None), blink=False)
+        if self.watching():
+            self.draw_watch(p, 250, W - 500)
+        else:
+            began = moment((self.progress or {}).get("started")) if items else None
+            secs = max(0, int(now - (began.timestamp() if began else self.asked or now)))
+            self.center_lcd(p, 250, W - 500, "Working for", f"{secs // 60}:{secs % 60:02d}", "or")
+        if not items:
+            dots = "." * (int(now * 2) % 4)
+            p.text(48, 352, f"Starting{dots}" if self.asked else f"Looking{dots}", 28, "white", font=NARROW, bold=True)
+            p.text(48, 394, "This takes a few seconds.", 20, "dm")
+            return
+        busy, room = next((n for n, i in enumerate(items) if i.get("state") == "working"), len(items) - 1), 5
+        first = max(0, min(busy - 2, len(items) - room))
+        y = 346
+        for i in items[first:first + room]:
+            state = i.get("state")
+            color = {"done": "g", "error": "rd", "working": "or"}.get(state, "dm")
+            p.box(48, y + 5, 18, 18, fill=color if state in ("done", "error") else None, line=color, width=2)
+            if state == "working" and int(now * 2) % 2:
+                p.box(53, y + 10, 8, 8, fill=color)
+            p.text(84, y, i.get("name") or "", 21, "white" if state == "working" else "tx", width=360, lines=1)
+            p.text(460, y + 3, i.get("detail") or "", 16.5, "dm", width=520, lines=1)
+            word = {"done": "Done", "error": "Failed", "skipped": "Skipped", "waiting": "Waiting"}.get(state, "Working")
+            pct = i.get("percent")
+            p.text(W - 48 - 240, y, f"{pct}%" if state == "working" and pct is not None else word, 20, color, width=240, align="r",
+                   font=MONO if state == "working" and pct is not None else PLAIN)
+            if state == "working":
+                p.box(84, y + 38, W - 132, 5, fill="line2")
+                if pct is not None:
+                    p.box(84, y + 38, (W - 132) * max(0, min(100, pct)) / 100, 5, fill="or")
+                else:
+                    p.box(84 + (W - 132 - 120) * (.5 - .5 * math.cos(now * 1.6)), y + 38, 120, 5, fill="or")
+            y += 58
+
+
+# ----------------------------------------------------------------- pictures for the Steam library
+
+def art(folder):
+    """The picture Steam shows in the library, in the four shapes it asks for."""
+    os.makedirs(folder, exist_ok=True)
+    sample = {"phase": "clear", "os_name": "System", "equipment": [{"key": str(n), "state": "ok"} for n in range(19)]}
+    for name, w, h in (("tall.png", 600, 900), ("wide.png", 920, 430), ("hero.png", 1920, 620), ("logo.png", 900, 300)):
+        surface = cairo.ImageSurface(cairo.Format.ARGB32, w, h)
+        p = Pen(cairo.Context(surface))
+        if name != "logo.png":
+            p.box(0, 0, w, h, fill="bg")
+        if name == "tall.png":
+            radar(p, 0, 0, 600, 560, sample, turn=.82)
+            operator(p, 60, 470, 190)
+            stack(p, 350, 470, 190)
+            p.text(0, 716, "BERNAL'S", 40, "g", font=NARROW, bold=True, width=600, align="c", spacing=6)
+            p.text(0, 760, "UPKEEP LAUNCHER", 58, "white", font=NARROW, bold=True, width=600, align="c", spacing=1)
+            p.text(0, 836, "TACTICAL UPKEEP ACTION", 22, "am", font=NARROW, bold=True, width=600, align="c", spacing=3.4)
+        elif name == "wide.png":
+            radar(p, 520, 0, 400, 430, sample, turn=.82)
+            p.text(46, 116, "BERNAL'S", 38, "g", font=NARROW, bold=True, spacing=6)
+            p.text(46, 156, "UPKEEP", 66, "white", font=NARROW, bold=True, spacing=1)
+            p.text(46, 218, "LAUNCHER", 66, "white", font=NARROW, bold=True, spacing=1)
+            p.text(46, 296, "TACTICAL UPKEEP ACTION", 21, "am", font=NARROW, bold=True, spacing=2.6)
+        elif name == "hero.png":
+            radar(p, 0, 0, 1920, 620, sample, turn=.82)
+        else:
+            p.text(0, 20, "BERNAL'S", 60, "g", font=NARROW, bold=True, spacing=9)
+            p.text(0, 84, "UPKEEP LAUNCHER", 106, "white", font=NARROW, bold=True, spacing=2)
+            p.text(0, 222, "TACTICAL UPKEEP ACTION", 40, "am", font=NARROW, bold=True, spacing=6)
+        if name != "logo.png":
+            scanlines(p, 0, 0, w, h, 4)
+            p.box(6, 6, w - 12, h - 12, line="line", width=2)
+        surface.write_to_png(os.path.join(folder, name))
+
+
+# ----------------------------------------------------------------- controllers
+
+JS_BUTTON, JS_AXIS, JS_INIT = 1, 2, 0x80
+KEYS = {0x130: "ok", 0x131: "back", 0x220: "up", 0x221: "down"}   # A or cross, B or circle, d-pads made of buttons
+STEAM_PAD = "28de:11ff"   # the pad Steam pretends to be, whatever controller you hold
+
+
+class Pads:
+    """Reads every controller the kernel shows as a joystick."""
+
+    def __init__(self, glib, press):
+        self.glib, self.press, self.open, self.held, self.timer = glib, press, {}, None, None
+        self.scan()
+        glib.timeout_add(2000, self.scan)
+
+    def scan(self):
+        try:
+            names = sorted(n for n in os.listdir("/dev/input") if n.startswith("js"))
+        except OSError:
+            names = []
+        for n in names:
+            if n not in self.open:
+                try:
+                    fd = os.open(f"/dev/input/{n}", os.O_RDONLY | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                self.open[n] = {"fd": fd, "steam": self.model(n) == STEAM_PAD, "maps": self.maps(fd)}
+                self.open[n]["watch"] = self.glib.io_add_watch(fd, self.glib.IO_IN | self.glib.IO_HUP | self.glib.IO_ERR, self.read, n)
+        return True
+
+    @staticmethod
+    def model(n):
+        try:
+            ids = [open(f"/sys/class/input/{n}/device/id/{k}").read().strip() for k in ("vendor", "product")]
+            return ":".join(ids)
+        except OSError:
+            return ""
+
+    @staticmethod
+    def maps(fd):
+        """What each button and axis number means on this controller."""
+        axes, buttons = list(range(64)), []
+        try:
+            raw = bytearray(64)
+            fcntl.ioctl(fd, 0x80406A32, raw)          # JSIOCGAXMAP
+            axes = list(raw)
+            raw = bytearray(1024)
+            fcntl.ioctl(fd, 0x84006A34, raw)          # JSIOCGBTNMAP
+            buttons = list(struct.unpack("<512H", raw))
+        except OSError:
+            buttons = [0x130, 0x131]
+        return axes, buttons
+
+    def read(self, fd, condition, n):
+        pad = self.open.get(n)
+        try:
+            data = os.read(fd, 8 * 64)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data or not pad:
+            os.close(fd)
+            self.open.pop(n, None)
+            self.hold(None)
+            return False
+        # Steam passes the real controller on as its own pad. Listening to both would press everything twice.
+        if any(q["steam"] for q in self.open.values()) and not pad["steam"]:
+            return True
+        for _, value, kind, number in struct.iter_unpack("<IhBB", data[:len(data) // 8 * 8]):
+            if kind & JS_INIT:
+                continue
+            axes, buttons = pad["maps"]
+            if kind == JS_BUTTON:
+                key = KEYS.get(buttons[number] if number < len(buttons) else 0)
+                if key in ("ok", "back") and value:
+                    self.press(key)
+                elif key:
+                    self.hold(key if value else None)
+            elif kind == JS_AXIS and (axes[number] if number < len(axes) else number) in (0x01, 0x11):   # left stick, d-pad
+                self.hold("up" if value < -18000 else "down" if value > 18000 else None)
+        return True
+
+    def hold(self, key):
+        """Up and down repeat while you hold them."""
+        if key == self.held:
+            return
+        self.held = key
+        if self.timer:
+            self.glib.source_remove(self.timer)
+            self.timer = None
+        if key:
+            self.press(key)
+            self.timer = self.glib.timeout_add(380, self.again, True)
+
+    def again(self, first):
+        self.press(self.held)
+        if first:
+            self.timer = self.glib.timeout_add(110, self.again, False)
+            return False
+        return True
+
+
+# ----------------------------------------------------------------- the window
+
+def window():
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    look = read(os.path.join(os.path.expanduser("~"), "homebrew", "settings", "Upkeep", "look.json")) or {}
+    app = App(plain=bool(look.get("plain")))
+    files = {k: os.path.join(BASE, f"{n}.json") for k, n in (("view", "status"), ("progress", "progress"), ("action", "action"))}
+    seen = {}
+
+    win = Gtk.Window(title="Bernal's Upkeep Launcher")
+    win.set_default_size(1280, 720)
+    area = Gtk.DrawingArea()
+    area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    win.add(area)
+
+    def news():
+        for k, path in files.items():
+            new = stamp(path)
+            if new != seen.get(k):
+                seen[k] = new
+                data = read(path)
+                if data:
+                    app.feed(**{k: data})
+
+    timer, looked, held, focus = [0], [0.0], {}, {"known": False}
+
+    def tick():
+        """Draws one picture and plans the next, sooner or later depending on what moves."""
+        now = time.monotonic()
+        if now - looked[0] >= 0.5 or not app.active:
+            looked[0] = now
+            news()
+        area.queue_draw()
+        timer[0] = GLib.timeout_add(1000 // app.pace(), tick)
+        return False
+
+    def wake():
+        """Something happened that may need a picture sooner than the next one was planned."""
+        if timer[0]:
+            GLib.source_remove(timer[0])
+        tick()
+
+    def press(key, pad=False):
+        # A controller is read straight from the kernel, also while another program is in front. What is
+        # pressed then is meant for that program.
+        if pad and not app.active:
+            return
+        app.press(key)
+        if app.quit:
+            Gtk.main_quit()
+        wake()
+
+    def on_key(_, event):
+        key = {Gdk.KEY_Up: "up", Gdk.KEY_Down: "down", Gdk.KEY_Return: "ok", Gdk.KEY_KP_Enter: "ok", Gdk.KEY_space: "ok",
+               Gdk.KEY_Escape: "back", Gdk.KEY_BackSpace: "back"}.get(event.keyval)
+        # A key that is held down comes again and again. Up and down may do that, the two that answer may not.
+        now = time.monotonic()
+        again = now - held.get(event.keyval, -9) < 1
+        held[event.keyval] = now
+        app.active = True   # the keyboard is only here when this window is in front
+        if key and not (again and key in ("ok", "back")):
+            press(key)
+        return bool(key)
+
+    def on_release(_, event):
+        held.pop(event.keyval, None)
+        return False
+
+    def on_click(_, event):
+        s = min(area.get_allocated_width() / W, area.get_allocated_height() / H)
+        app.active = True
+        app.click((event.x - (area.get_allocated_width() - W * s) / 2) / s, (event.y - (area.get_allocated_height() - H * s) / 2) / s)
+        if app.quit:
+            Gtk.main_quit()
+        wake()
+
+    def on_front(*_):
+        focus["known"] = True
+        app.active = True
+        wake()
+        return False
+
+    def on_behind(*_):
+        # Only a window that was once told it is in front can believe that it no longer is. Where that is never
+        # told, the screen stays as lively as it was.
+        if focus["known"]:
+            app.active = False
+        held.clear()
+        return False
+
+    area.connect("draw", lambda a, cr: app.draw(cr, a.get_allocated_width(), a.get_allocated_height()))
+    area.connect("button-press-event", on_click)
+    win.connect("key-press-event", on_key)
+    win.connect("key-release-event", on_release)
+    win.connect("focus-in-event", on_front)
+    win.connect("focus-out-event", on_behind)
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+    news()
+    app.ready()
+    # Opened by hand with an old result on the screen: look again straight away.
+    d = moment((app.view or {}).get("time"))
+    if (not d or time.time() - d.timestamp() > 600) and not app.working():
+        app.request(["scan"])
+    win.fullscreen()
+    win.show_all()
+    win.get_window().set_cursor(Gdk.Cursor.new_for_display(win.get_display(), Gdk.CursorType.BLANK_CURSOR))
+    pads = Pads(GLib, lambda key: press(key, True))   # noqa: F841 (kept alive here)
+    tick()
+    Gtk.main()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="upkeep-rescue", description="The TV screen of Bernal's Upkeep Launcher")
+    ap.add_argument("--art", metavar="FOLDER", help="make the pictures for the Steam library")
+    ap.add_argument("--shot", metavar="OUT.png", help="draw one screen into a file")
+    ap.add_argument("--status", help="with --shot: the status.json to show")
+    ap.add_argument("--progress", help="with --shot: the progress.json to show")
+    ap.add_argument("--page", default="main", help="with --shot: main, evidence, saves, plugins, manual or confirm")
+    ap.add_argument("--focus", type=int, default=0, help="with --shot: which button is selected")
+    ap.add_argument("--notice", help="with --shot: a message to show")
+    ap.add_argument("--size", default="1920x1080")
+    a = ap.parse_args()
+    if a.art:
+        return art(a.art)
+    if not a.shot:
+        return window()
+    app = App()
+    app.feed(view=read(a.status) if a.status else None, progress=read(a.progress) if a.progress else None)
+    app.said = 1   # everything has been said
+    if a.page == "confirm":
+        fix = next((i for i in app.page_main(app.view or {}).items if i.act), None)
+        fix.act()
+    elif a.page != "main":
+        app.stack.append(a.page)
+    app.focus[a.page] = a.focus
+    if a.notice:
+        app.notice = (not a.notice.startswith("!"), a.notice.lstrip("!"), time.time() + 99)
+    w, h = (int(n) for n in a.size.split("x"))
+    surface = cairo.ImageSurface(cairo.Format.RGB24, w, h)
+    app.draw(cairo.Context(surface), w, h)
+    surface.write_to_png(a.shot)
+
+
+if __name__ == "__main__":
+    main()

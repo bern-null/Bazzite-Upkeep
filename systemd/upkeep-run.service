@@ -1,0 +1,13 @@
+[Unit]
+Description=Upkeep: update the system, apps, Decky and plugins, then check them
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@UPKEEP@ run
+# Lowest priority so it never fights a game for CPU or disk
+Nice=19
+CPUWeight=1
+IOSchedulingClass=idle
+TimeoutStartSec=8h

@@ -1,0 +1,11 @@
+{
+  "name": "Bernal's Upkeep Launcher",
+  "author": "Jonathan",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility"],
+    "description": "Keeps Steam, Decky and plugins working: updates them, finds what broke, and puts it back.",
+    "image": ""
+  }
+}
